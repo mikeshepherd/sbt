@@ -10,8 +10,22 @@
       pkgs = import nixpkgs { inherit system; };
       inherit (pkgs) lib;
       jdk = pkgs.jdk21;
-      graalvm = pkgs.graalvmPackages.graalvm-ce;
       version = "2.1.0-SNAPSHOT";
+      sbtnVersion = "2.1.0-e5346417";
+      sbtnDist = pkgs.linkFarm "sbtn-dist" (
+        lib.mapAttrsToList (name: hash: {
+          name = "v${sbtnVersion}/${name}";
+          path = pkgs.fetchurl {
+            url = "https://github.com/sbt/sbtn-dist/releases/download/v${sbtnVersion}/${name}";
+            inherit hash;
+          };
+        }) {
+          "sbtn-aarch64-pc-linux-${sbtnVersion}.tar.gz" = "sha256-KINPHbPq8X0+9i3CQbRzsa6ixU+tDobykMhMwPq8UWQ=";
+          "sbtn-universal-apple-darwin-${sbtnVersion}.tar.gz" = "sha256-TK1D99idAB1quRe/Az8fdK9/m255BtlctTTpU2m1HKY=";
+          "sbtn-x86_64-pc-linux-${sbtnVersion}.tar.gz" = "sha256-PBqp/VM51Qy6wJVgZhkBGInzBc9KKPNg1IDul1KKlNA=";
+          "sbtn-x86_64-pc-win32-${sbtnVersion}.zip" = "sha256-+LDBKeiczMt9jE/vTUmE6LVotWOnbtgO0+EwsvTngE8=";
+        }
+      );
       buildDefinition = lib.cleanSourceWith {
         src = self;
         filter =
@@ -71,8 +85,10 @@
         pname = "sbt";
         inherit version;
         src = self;
-        nativeBuildInputs = [ pkgs.sbt jdk pkgs.makeWrapper pkgs.cacert ];
+        nativeBuildInputs = [ pkgs.sbt pkgs.unzip pkgs.makeWrapper jdk pkgs.cacert ];
         buildInputs = [ sbtDependencies ];
+        dontPatchShebangs = true;
+        dontPatchELF = true;
 
         buildPhase = ''
           runHook preBuild
@@ -94,28 +110,45 @@
             -Dsbt.ivy.home="$HOME/ivy2" \
             "sbtRoot / publishLocalBinAll" \
             "bundledLauncherProj / Compile / packageBin"
+          launcher=$(find target/out -type f -name sbt-launch.jar -print -quit)
+          test -n "$launcher"
+          mkdir -p target/out/jvm/u/sbt-launcher-packaging \
+            target/out/jvm/scala-2.12.21/dist/lib/local-preloaded
+          cp "$launcher" target/out/jvm/u/sbt-launcher-packaging/sbt-launch.jar
+          cp -r "$HOME/ivy2/local/." target/out/jvm/scala-2.12.21/dist/lib/local-preloaded/
+          sbt --server -batch -Dsbt.io.virtual=false -Dsbt.server.autostart=false \
+            -Dsbt.boot.directory="$HOME/sbt-boot" \
+            -Dsbt.ivy.home="$HOME/ivy2" \
+            -Dsbt.build.version=${version} -Dsbt.build.offline=true \
+            'project launcherPackage' \
+            'set sbtnJarsBaseUrl := "file://${sbtnDist}"' \
+            'Universal / packageBin'
           runHook postBuild
         '';
 
         installPhase = ''
           runHook preInstall
-          mkdir -p "$out/bin" "$out/share/sbt/bin" "$out/share/sbt/ivy2"
-          cp sbt "$out/share/sbt/bin/sbt"
-          substituteInPlace "$out/share/sbt/bin/sbt" \
-            --replace-fail 'init_sbt_version=_to_be_replaced' 'init_sbt_version=${version}'
-          launcher=$(find target/out -type f -name sbt-launch.jar -print -quit)
-          test -n "$launcher"
-          cp "$launcher" "$out/share/sbt/bin/sbt-launch.jar"
-          cp -r "$HOME/ivy2/local" "$out/share/sbt/ivy2/local"
-          cat > "$out/share/sbt/repositories" <<EOF
+          package=$(find target/out/jvm/u/sbt-launcher-packaging/universal -maxdepth 1 -name '*.zip' -print -quit)
+          test -n "$package"
+          unzip -q "$package" -d "$TMPDIR/distribution"
+          mkdir -p "$out/bin" "$out/share/sbt"
+          cp -a "$TMPDIR/distribution/sbt/." "$out/share/sbt/"
+          for bin in "$out/share/sbt/bin/"*; do
+            if [ "''${bin##*/}" != sbt ]; then
+              ln -s "$bin" "$out/bin/''${bin##*/}"
+            fi
+          done
+          ln -s "$out/share/sbt/conf" "$out/conf"
+          ln -s "$out/share/sbt/LICENSE" "$out/LICENSE"
+          ln -s "$out/share/sbt/NOTICE" "$out/NOTICE"
+          cat > "$out/share/sbt-bootstrap-repositories" <<EOF
           [repositories]
-            local-sbt: file://$out/share/sbt/ivy2/local/, [organization]/[module]/[revision]/[type]s/[artifact](-[classifier]).[ext]
+            bundled-sbt: file://$out/share/sbt/lib/local-preloaded/, [organization]/[module]/[revision]/[type]s/[artifact](-[classifier]).[ext], bootOnly
+            local
             maven-central: https://repo1.maven.org/maven2/
           EOF
-          makeWrapper "$out/share/sbt/bin/sbt" "$out/bin/sbt" \
-            --set JAVA_HOME ${jdk} \
-            --prefix PATH : ${lib.makeBinPath [ jdk pkgs.coreutils pkgs.gnused pkgs.gnugrep pkgs.curl ]} \
-            --add-flags "--server -Dsbt.repository.config=$out/share/sbt/repositories"
+          makeWrapper ${pkgs.bash}/bin/bash "$out/bin/sbt" \
+            --add-flags "$out/share/sbt/bin/sbt -Dsbt.repository.config=$out/share/sbt-bootstrap-repositories"
           runHook postInstall
         '';
 
@@ -124,18 +157,40 @@
           runHook preInstallCheck
           export HOME="$TMPDIR/install-home"
           mkdir -p "$HOME"
-          "$out/bin/sbt" --version --allow-empty | grep -q "${version}"
-          test -d "$out/share/sbt/ivy2/local/org.scala-sbt/sbt/${version}"
+          grep -Fq 'declare init_sbt_version=${version}' "$out/share/sbt/bin/sbt"
+          grep -Fxq '  local' "$out/share/sbt-bootstrap-repositories"
+          test -x "$out/bin/sbtn-x86_64-pc-linux"
+          test -f "$out/bin/sbt-launch.jar"
+          test -f "$out/share/sbt/lib/local-preloaded/org.scala-sbt/sbt/${version}/jars/sbt.jar"
+          cmp "$out/share/sbt/lib/local-preloaded/org.scala-sbt/sbt/${version}/jars/sbt.jar" \
+            "$TMPDIR/home/ivy2/local/org.scala-sbt/sbt/${version}/jars/sbt.jar"
+          test -f "$out/share/sbt/lib/local-preloaded/org.scala-sbt/main_3/${version}/jars/main_3.jar"
+          cmp "$out/share/sbt/lib/local-preloaded/org.scala-sbt/main_3/${version}/jars/main_3.jar" \
+            "$TMPDIR/home/ivy2/local/org.scala-sbt/main_3/${version}/jars/main_3.jar"
+          unzip -Z1 "$out/share/sbt/lib/local-preloaded/org.scala-sbt/main_3/${version}/jars/main_3.jar" \
+            | grep -Fx 'sbt/internal/server/BuildServerProtocol$.class'
           cp -r ${sbtDependencies}/coursier "$HOME/coursier"
           chmod -R u+w "$HOME/coursier"
           export COURSIER_CACHE="$HOME/coursier"
-          mkdir -p "$HOME/project"
+          mkdir -p "$HOME/project" "$HOME/.sbt" \
+            "$HOME/.ivy2/local/local.test/cache-fixture/1.0/ivys" \
+            "$HOME/.ivy2/local/local.test/cache-fixture/1.0/jars" "$TMPDIR/empty-jar"
+          printf '[repositories]\n  local\n  maven-central: https://repo1.maven.org/maven2/\n' > "$HOME/.sbt/repositories"
+          cat > "$HOME/.ivy2/local/local.test/cache-fixture/1.0/ivys/ivy.xml" <<'EOF'
+          <ivy-module version="2.0">
+            <info organisation="local.test" module="cache-fixture" revision="1.0"/>
+            <publications><artifact name="cache-fixture" type="jar" ext="jar"/></publications>
+          </ivy-module>
+          EOF
+          jar cf "$HOME/.ivy2/local/local.test/cache-fixture/1.0/jars/cache-fixture.jar" -C "$TMPDIR/empty-jar" .
           printf 'sbt.version=${version}\n' > "$HOME/project/build.properties"
           printf 'scalaVersion := "3.9.0"\n' > "$HOME/build.sbt"
           cd "$HOME"
           set -o pipefail
-          "$out/bin/sbt" --no-colors -batch -Dsbt.server.autostart=false \
-            "show sbtVersion" 2>&1 | tee "$TMPDIR/sbt-version.log"
+          "$out/bin/sbt" --server --no-colors -batch -Dsbt.server.autostart=false \
+            -Duser.home="$HOME" "show sbtVersion" \
+            'set libraryDependencies += "local.test" % "cache-fixture" % "1.0"' update \
+            2>&1 | tee "$TMPDIR/sbt-version.log"
           grep -Fxq "[info] ${version}" "$TMPDIR/sbt-version.log"
           runHook postInstallCheck
         '';
@@ -148,73 +203,18 @@
           platforms = [ system ];
         };
       };
-      sbtn = pkgs.stdenvNoCC.mkDerivation {
-        pname = "sbtn";
-        inherit version;
-        src = self;
-        nativeBuildInputs = [ pkgs.sbt jdk graalvm pkgs.makeWrapper pkgs.patchelf pkgs.cacert ];
-        buildInputs = [ sbtDependencies ];
-
-        buildPhase = ''
-          runHook preBuild
-          export HOME="$TMPDIR/home"
-          mkdir -p "$HOME"
-          cp -r ${sbtDependencies}/sbt-boot "$HOME/sbt-boot"
-          cp -r ${sbtDependencies}/coursier "$HOME/coursier"
-          if [ -d ${sbtDependencies}/ivy2 ]; then
-            cp -r ${sbtDependencies}/ivy2 "$HOME/ivy2"
-          else
-            mkdir -p "$HOME/ivy2"
-          fi
-          chmod -R u+w "$HOME"
-          export JAVA_HOME=${jdk}
-          export CI=true
-          export COURSIER_CACHE="$HOME/coursier"
-          sbt --server -batch -Dsbt.io.virtual=false -Dsbt.server.autostart=false \
-            -Dsbt.boot.directory="$HOME/sbt-boot" \
-            -Dsbt.ivy.home="$HOME/ivy2" \
-            'set sbtClientProj / nativeImageCommand := Seq("${graalvm}/bin/native-image")' \
-            'sbtClientProj / nativeImage'
-          runHook postBuild
-        '';
-
-        installPhase = ''
-          runHook preInstall
-          mkdir -p "$out/bin" "$out/libexec"
-          cp target/out/jvm/u/sbt-client/bin/sbtn "$out/libexec/sbtn"
-          patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} "$out/libexec/sbtn"
-          makeWrapper "$out/libexec/sbtn" "$out/bin/sbtn" \
-            --add-flags "--sbt-script=${sbt}/bin/sbt"
-          runHook postInstall
-        '';
-
-        doInstallCheck = true;
-        installCheckPhase = ''
-          runHook preInstallCheck
-          export HOME="$TMPDIR/install-home"
-          mkdir -p "$HOME/project"
-          cp -r ${sbtDependencies}/coursier "$HOME/coursier"
-          chmod -R u+w "$HOME/coursier"
-          export COURSIER_CACHE="$HOME/coursier"
-          printf 'sbt.version=${version}\n' > "$HOME/project/build.properties"
-          printf 'scalaVersion := "3.9.0"\n' > "$HOME/build.sbt"
-          cd "$HOME"
-          set -o pipefail
-          timeout 120 "$out/bin/sbtn" -Dsbt.log.noformat=true about \
-            2>&1 | tee "$TMPDIR/sbtn-about.log"
-          grep -Fq "This is sbt ${version}" "$TMPDIR/sbtn-about.log"
-          timeout 60 "$out/bin/sbtn" shutdown
-          runHook postInstallCheck
-        '';
-
+      sbtn = pkgs.runCommand "sbtn-${sbtnVersion}" {
         meta = {
-          description = "Native sbt client built from source";
+          description = "Native sbt client from the upstream distribution";
           homepage = "https://www.scala-sbt.org/";
           license = lib.licenses.asl20;
           mainProgram = "sbtn";
           platforms = [ system ];
         };
-      };
+      } ''
+        mkdir -p "$out/bin"
+        ln -s ${sbt}/bin/sbtn-x86_64-pc-linux "$out/bin/sbtn"
+      '';
     in
     {
       packages.${system} = {
